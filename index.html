@@ -192,6 +192,8 @@ const PARAMS = [
     { k: 'attBW', l: 'Attitude bandwidth ωn', min: 0.4, max: 3, st: 0.05, u: 'rad/s' },
     { k: 'glideGain', l: 'Glide guidance gain', min: 0.05, max: 0.6, st: 0.01, u: '' },
     { k: 'glideTiltMax', l: 'Max glide bank/pitch', min: 4, max: 30, st: 1, u: '°' },
+    { k: 'turnBank', l: 'Gulf turn-back bank', min: 10, max: 40, st: 1, u: '°' },
+    { k: 'glideArrSpeed', l: 'Final-glide arrival drift', min: 0, max: 20, st: 0.5, u: 'm/s' },
     { k: 'maxTilt', l: 'Max powered tilt', min: 6, max: 35, st: 1, u: '°' },
     { k: 'holdOffset', l: 'Offshore aim offset (pre-GO)', min: 0, max: 60, st: 1, u: 'm' },
     { k: 'flipKick', l: 'Flip Δv estimate (glide aim)', min: 30, max: 70, st: 0.5, u: 'm/s' },
@@ -215,8 +217,10 @@ const PARAMS = [
   { g: 'Initial conditions & uncertainty', items: [
     { k: 'dispersion', l: 'Dispersion scale', min: 0, max: 3, st: 0.05, u: '×', reset: 1 },
     { k: 'startAlt', l: 'Start altitude', min: 3000, max: 20000, st: 100, u: 'm', reset: 1 },
-    { k: 'startDownrange', l: 'Start downrange (E)', min: -1000, max: 8000, st: 50, u: 'm', reset: 1 },
-    { k: 'startCrossrange', l: 'Start crossrange (N)', min: -3000, max: 3000, st: 50, u: 'm', reset: 1 },
+    { k: 'startDownrange', l: 'Start downrange (E)', min: -8000, max: 8000, st: 50, u: 'm', reset: 1 },
+    { k: 'startCrossrange', l: 'Start crossrange (N)', min: -6000, max: 6000, st: 50, u: 'm', reset: 1 },
+    { k: 'startCourse', l: 'Start course (0°=E, 90°=N)', min: -180, max: 180, st: 5, u: '°', reset: 1 },
+    { k: 'startSpeed', l: 'Start ground speed', min: 20, max: 200, st: 5, u: 'm/s', reset: 1 },
   ] },
 ];
 const fmtV = (it, v) => it.type === 'bool' ? (v ? 'ON' : 'OFF') : (Math.abs(v) >= 100 || it.st >= 1 ? Math.round(v) : v.toFixed(it.st < 0.1 ? 2 : 1)) + (it.u ? ' ' + it.u : '');
@@ -281,11 +285,11 @@ function newRun(s) {
    ====================================================================== */
 const TL = ['BELLY-FLOP', 'IGNITION', 'FLIP', 'LANDING BURN', 'TOWER DIVERT', 'CATCH', 'CAUGHT'];
 const PHASE_DESC = {
-  'BELLY-FLOP': 'Unpowered belly-first glide; four flaps hold attitude, banking steers. Catch poll 1 (weather, nav, tower, propellant) at ~2.8 km decides tower vs offshore before the relight.',
-  'IGNITION': 'Three sea-level Raptors spinning up (stochastic start time) while the flaps pitch the nose up. The ship arrives tail-first so the flip thrust kills its horizontal speed.',
-  'FLIP': 'Gimbal + flaps rotate the ship ~90° to vertical on three engines. No hover anywhere from here: one continuous hoverslam.',
+  'BELLY-FLOP': 'Unpowered belly-first glide, nose leading. Outbound past the coast over the Gulf, a banked turn-back (catch poll 1 decides tower vs. late-reentry Gulf splash), then a westbound final glide from the sea toward the tower.',
+  'IGNITION': 'Three sea-level Raptors spinning up (stochastic start time) while the flaps pitch the nose up. The ship arrives nose-first toward the tower, so the flip thrust pushes it in toward the chopsticks.',
+  'FLIP': 'Gimbal + flaps swing the tail down and the nose up through vertical on three engines; the thrust carries the ship toward the tower, then it leans back to brake. No hover: one continuous suicide burn.',
   'LANDING BURN': 'Hoverslam aimed at a point just offshore of the tower (tower-safe default). Divert gate: engines, nav, winds, tower, propellant and divert-time are checked once.',
-  'TOWER DIVERT': 'GO — the hoverslam target is shifted into the chopsticks. Vertical: constant-deceleration E-guidance; lateral: braking-distance-aware law finishing ~2 s before the gate.',
+  'TOWER DIVERT': 'GO — the hoverslam target is shifted into the chopsticks. Three engines drop to two as soon as two can carry the braking; constant-deceleration E-guidance, lateral finishing ~1 s before the gate.',
   'CATCH': 'Catch gate: one engine, chopsticks closing, terminal sink onto the rails. Pins may land anywhere along the rails; commit point 6 m above them — no wave-off after that.',
   'CAUGHT': 'Pin contact sensed by tower load cells — engine cutoff, weight transferred to the chopsticks.',
   'DIVERT': 'ABORT — tower protected. Hoverslam into the water offshore (stays above the tower if it is in the way).',
@@ -492,7 +496,8 @@ function drawMap() {
   const hp = sim.holdPoint();
   ring(c, sx(hp[0]), sy(hp[1]), Math.max(4, 3 * k), COL.s1, 'AIM');
   ring(c, sx(0), sy(0), Math.max(3, 1.5 * k), '#e9edf3', mapMode === 'pad' ? 'CATCH' : '');
-  ring(c, sx(SITE.abort[0]), sy(SITE.abort[1]), Math.max(6, 30 * k), COL.warn, 'DIVERT ZONE');
+  const ap = sim.ctrl.abortPt || SITE.abort;
+  ring(c, sx(ap[0]), sy(ap[1]), Math.max(6, 30 * k), COL.warn, 'DIVERT ZONE');
   // ground track
   const tr = sim.trail;
   if (tr.length > 1) {
@@ -640,7 +645,7 @@ function updateTop() {
     el.classList.toggle('bad', false);
   });
   if (lost) { const el = document.querySelector(`.tl[data-p="${c.lastNominal || 'BELLY-FLOP'}"]`); if (el) { el.classList.add('now', 'bad'); } }
-  $('phaseName').textContent = c.phase;
+  $('phaseName').textContent = c.phase === 'BELLY-FLOP' && c.leg ? `BELLY-FLOP · ${c.leg === 'OUTBOUND' ? 'OUTBOUND (GULF)' : c.leg === 'TURN' ? 'TURN-BACK' : 'FINAL FROM SEA'}` : c.phase;
   $('phaseDesc').textContent = PHASE_DESC[c.phase] || '';
   const mb = $('modeBadge');
   mb.textContent = lost ? 'LOST' : c.phase === 'CAUGHT' ? 'SECURED' : div ? 'ABORT' : c.go ? 'GO' : 'NOMINAL';
@@ -978,6 +983,7 @@ function build3D() {
     beacon.material.color.setHex(Math.sin(time * 4) > 0 ? 0xff2a2a : 0x330000);
     waterNrm.offset.set(time * 0.002, time * 0.0013);
     keepOut.material.opacity = sim.ctrl.go ? 0.015 : 0.045;
+    { const ap = sim.ctrl.abortPt || SITE.abort; abortRing.position.set(ap[0], ap[1], 0.2); abortDisc.position.set(ap[0], ap[1], 0.15); }
     updateCamera(dtReal);
     renderer.render(scene, camera);
   }

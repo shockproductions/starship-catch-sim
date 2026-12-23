@@ -83,7 +83,7 @@ const VEH = {
     { id: 'FL', x: 17, y: -6.0, A: 22 }, { id: 'FR', x: 17, y: 6.0, A: 22 },
     { id: 'AL', x: -20, y: -6.5, A: 40 }, { id: 'AR', x: -20, y: 6.5, A: 40 }],
   X_PIN: 13, PIN_R0: 4.6, PIN_R1: 6.3,
-  T_NOM: 2.3e6, ISP: 330, GIMBAL_MAX: 15 * DEG, GIMBAL_RATE: 25 * DEG,
+  T_NOM: 2.75e6, ISP: 345,   // Raptor 3 sea-level class (~280 tf); V3 ship (Flights 15/16) GIMBAL_MAX: 15 * DEG, GIMBAL_RATE: 25 * DEG,
   RCS: [0.30e6, 0.8e6, 0.8e6],
   FLAP_RATE: 0.7,       // exposure fraction per second
 };
@@ -102,15 +102,16 @@ const DEFAULTS = {
   // environment
   windSpeed: 7,  windDir: 110, windVeer: 25, gust: 2.0, rhoScale: 1.0,
   // vehicle
-  dryMass: 100, propMass: 11, cdScale: 1.0, cmOffset: -1.0,
+  dryMass: 130, propMass: 16, cdScale: 1.0, cmOffset: -1.0,
   // engines
   startMean: 2.4, startSigma: 0.15, startFailProb: 3, thrustSigma: 1.5, minThrottle: 0.40,
   inflightFailRate: 0,       // % per minute per running engine
   // initial state
-  startAlt: 10000, startDownrange: 2600, startCrossrange: 700,
+  // re-entry ground track: in from the west over land, out over the Gulf, banking turn, final approach from the sea
+  startAlt: 14000, startDownrange: -3000, startCrossrange: 2000, startCourse: 90, startSpeed: 90,
   // guidance & control
-  ignAlt: 620, adaptiveIgn: true, attBW: 1.4, glideGain: 0.25, glideTiltMax: 16,
-  maxTilt: 25, holdOffset: 10, railWindow: 4, flipKick: 52, armHeight: 90, catchClear: 8.0, gateSink: 3.0, termRate: 1.0,
+  ignAlt: 600, adaptiveIgn: true, attBW: 1.4, glideGain: 0.25, glideTiltMax: 16, turnBank: 25, glideArrSpeed: 6,
+  maxTilt: 30, holdOffset: 5, railWindow: 4, flipKick: 52, armHeight: 90, catchClear: 4.0, gateSink: 3.0, termRate: 1.5,
   minEnginesFlip: 2, allowEngineOutCatch: false,
   // go / no-go
   windLimit: 16, propReserve: 1.0,
@@ -156,11 +157,11 @@ class Sim {
     this.dryActual = P.dryMass * 1000 + d.mass * 1000;
 
     const p0 = [P.startDownrange + d.p0[0], P.startCrossrange + d.p0[1], P.startAlt + d.p0[2]];
-    const hTo = norm([-p0[0], -p0[1], 0]);
+    const hd0 = [Math.sin(P.startCourse * DEG), Math.cos(P.startCourse * DEG), 0];
     this.p = p0;
-    this.v = [hTo[0] * 55 + d.v0[0], hTo[1] * 55 + d.v0[1], -110 + d.v0[2]];
-    // belly-flop attitude: nose along heading, belly down
-    const Z = [0, 0, -1], X = scl(hTo, -1), Y = cross(Z, X);
+    this.v = [hd0[0] * P.startSpeed + d.v0[0], hd0[1] * P.startSpeed + d.v0[1], -120 + d.v0[2]];
+    // belly-flop attitude: NOSE-FIRST along the direction of travel, belly down
+    const Z = [0, 0, -1], X = hd0, Y = cross(Z, X);
     this.q = qmul(qFromAxes(X, Y, Z), qFromRotVec(d.att0));
     this.w = [0, 0, 0];
 
@@ -185,13 +186,18 @@ class Sim {
     // controller state
     this.ctrl = {
       phase: 'BELLY-FLOP', mode: 'NOMINAL', abortReason: null,
-      heading: scl(hTo, -1), tIgn: null, tPhase: 0, integ: [0, 0, 0],
+      heading: hd0.slice(), tIgn: null, tPhase: 0, integ: [0, 0, 0],
       go: false, pollName: '', gateDone: false, poll1: false, abortPt: null, divTerm: false, tgo: 0, checks: {}, engAnomaly: false, loadT: 0,
       hIgnEff: P.ignAlt, target: null, attErr: 0, tauCmd: [0, 0, 0],
       locT: 0, divertStage: 0, catchSettle: 0, transOkT: 0, catchX: undefined,
+      // glide legs: OUTBOUND (over land, out over the Gulf) → TURN (banked 180°) → FINAL (nose-first toward the tower)
+      leg: 'OUTBOUND', outO: [P.startDownrange, P.startCrossrange], outD: hd0.slice(), turnSign: 0, turnPred: null,
     };
+    // already pointed at the tower (e.g. a custom start east of it): skip straight to the final approach
+    const toAim = norm([this.holdPoint()[0] - p0[0], this.holdPoint()[1] - p0[1], 0]);
+    if (p0[0] > SITE.coastX && dot(toAim, hd0) > 0.5) this.ctrl.leg = 'FINAL';
     this.stepCount = 0;
-    this.log(`Mission start — seed ${this.seed}. Entry interface complete, belly-flop established at ${(p0[2] / 1000).toFixed(1)} km.`, 'phase');
+    this.log(`Mission start — seed ${this.seed}. Entry interface complete, belly-flop established at ${(p0[2] / 1000).toFixed(1)} km, ${(Math.abs(p0[0]) / 1000).toFixed(1)} km ${p0[0] < 0 ? 'inland' : 'offshore'}, nose-first on course ${P.startCourse.toFixed(0)}°.`, 'phase');
   }
 
   /* ---------------- geometry helpers ---------------- */
@@ -201,6 +207,20 @@ class Sim {
   inertia(m) { return [m * 4.5 * 4.5 * 0.8, m * (50 * 50 / 12 + 5), m * (50 * 50 / 12 + 5)]; }
   holdZ() { return this.P.armHeight + this.P.catchClear - (VEH.X_PIN - this.P.cmOffset); }   // gate: pins catchClear above rails
   splashZ() { return 0.4 + (this.P.cmOffset - VEH.X_TAIL); }
+  // time to fall from z to zEnd at terminal velocity through an exponential atmosphere (v_t ∝ ρ^-1/2 ∝ e^{z/2H}),
+  // self-calibrated from the current sink rate
+  timeToAlt(z, zEnd, sink) {
+    if (z <= zEnd) return 0;
+    const H2 = 17000, vt0 = Math.max(25, sink * Math.exp(-z / H2));
+    return H2 / vt0 * (Math.exp(-zEnd / H2) - Math.exp(-z / H2));
+  }
+  // horizontal distance from the relight point to the aim point. Nose-first: spin-up drift at the slow arrival speed,
+  // then the flip's push toward the tower (thrust swinging up through the horizontal), which the ship brakes by leaning
+  // back as it comes vertical — net travel ≈ 1.9 s × the flip Δv (Δv ∝ thrust/mass)
+  flipLead(m) {
+    const P = this.P, va = P.glideArrSpeed, kick = P.flipKick * 112000 / m;
+    return va * (P.startMean + 0.12) + 1.7 * kick;
+  }
   holdPoint() { return [SITE.catchPt[0] + this.P.holdOffset, SITE.catchPt[1], this.holdZ()]; }
   catchPoint() { return [SITE.catchPt[0], SITE.catchPt[1], this.holdZ()]; }
   pinContactZ() { return this.P.armHeight - 0.4 - (VEH.X_PIN - this.P.cmOffset); }
@@ -543,21 +563,30 @@ class Sim {
     // before the burn there is time to retarget the glide far offshore; after it, splash at the offshore aim point
     const early = ['BELLY-FLOP', 'IGNITION'].includes(c.phase);
     const aim = this.holdPoint();
-    c.abortPt = early ? SITE.abort.slice() : [Math.max(aim[0], SITE.coastX) + 35, aim[1]];
+    const gulf = c.phase === 'BELLY-FLOP' && c.leg !== 'FINAL';
+    if (gulf) {
+      // late-reentry option: don't turn back — keep gliding out and splash down in the Gulf
+      const vh = Math.hypot(this.nav.v[0], this.nav.v[1]), tr = this.timeToAlt(this.nav.p[2], c.hIgnEff, -this.nav.v[2]);
+      const d = Math.min(0.55 * vh * tr, 6000);
+      c.abortPt = [Math.max(SITE.coastX + 1500, this.nav.p[0] + c.heading[0] * d), this.nav.p[1] + c.heading[1] * d];
+      c.leg = 'FINAL';
+    } else c.abortPt = early ? SITE.abort.slice() : [Math.max(aim[0] + 60, SITE.coastX + 40, this.nav.p[0] + 20), aim[1]];
     this.arms.cmd = 1;
-    this.log(`ABORT — ${reason}. ${early ? 'Retargeting to offshore divert zone.' : 'Wave-off: hoverslam into the water at the offshore aim point.'}`, 'crit');
+    this.log(`ABORT — ${reason}. ${gulf ? 'No turn-back: continuing out over the Gulf to a splashdown zone.' : early ? 'Retargeting to offshore divert zone.' : 'Wave-off: hoverslam into the water at the offshore aim point.'}`, 'crit');
     if (['LANDING BURN', 'TOWER DIVERT', 'CATCH'].includes(c.phase)) this.setPhase('DIVERT', 'Divert — tower protected, hoverslam to water', 'warn');
   }
 
   /* ---------------- ignition altitude (with adaptive fail-safe) ---------------- */
-  // minimum safe relight altitude: spin-up + flip + braking at 80 % of two-engine authority + gate height
+  // required relight altitude for the suicide-burn sequence: worst-case spin-up + flip (both at ~full sink rate), then the
+  // two-engine hoverslam from the post-flip sink rate at the design deceleration (≈ 8 m/s², inside the band two engines can
+  // fly: above the minimum-throttle floor, well below full thrust), + gate height
   requiredIgnAlt(vDown) {
     const P = this.P, m = this.massEst();
-    const aDec = Math.max(2, (2 * VEH.T_NOM * 0.95) / m - G0) * 0.8;
+    const aDec = clamp((2 * VEH.T_NOM * P.minThrottle) / m - G0 + 2.5, 6, 12);
     const tStart = P.startMean + 2.5 * P.startSigma;
-    vDown = Math.min(vDown, 60);                         // evaluated for the near-ground terminal sink rate
-    const vAfter = 0.95 * vDown;                         // the flip mostly brakes horizontally; sink rate survives it
-    return vDown * (tStart + 3.2) + vAfter * vAfter / (2 * aDec) + this.holdZ() + 30;
+    vDown = Math.min(vDown, 70);                         // evaluated for the near-ground terminal sink rate
+    const vAfter = 0.45 * vDown;                         // the nose-up flip on three engines kills ~55 % of the sink rate
+    return vDown * tStart + 0.8 * vDown * 3.0 + vAfter * vAfter / (2 * aDec) + this.holdZ() + 15;
   }
   // propellant for the rest of the hoverslam: Δv = |v| + gravity loss over tgo + lateral divert + terminal descent
   propForBurn(v, tgo, lateral, m) {
@@ -593,17 +622,16 @@ class Sim {
     if (this.arms.fault && nearTower && !c.committed) this.abort('Tower reports chopstick hydraulics fault');
     if (c.phase === 'TOWER DIVERT' && c.mode === 'NOMINAL') {
       // stopping point at full lateral braking authority must not pass the catch point toward the tower
-      const aStop = 0.6 * G0 * Math.tan(P.maxTilt * DEG), vh = Math.hypot(v[0], v[1]);
+      const aStop = 0.75 * Math.sin(P.maxTilt * DEG) * Math.max(G0, nRun * VEH.T_NOM * 0.9 / m), vh = Math.hypot(v[0], v[1]);
       const stop = [p[0] + v[0] * vh / (2 * aStop), p[1] + v[1] * vh / (2 * aStop)];
-      const tx = (SITE.tower.x0 + SITE.tower.x1) / 2;
-      if (Math.hypot(stop[0] - tx, stop[1]) < 10.5 && p[2] < 240) this.abort('Predicted lateral overshoot toward tower');
+      if (stop[0] < SITE.tower.x1 + VEH.R + 1 && Math.abs(stop[1]) < 14 && p[2] < 240) this.abort('Predicted lateral overshoot toward tower');
     }
     const towerWindMeas = len(this.windMean(P.armHeight, false)) + len(this.gust) * 0.7;
     c.towerWind = towerWindMeas;
     if (c.mode === 'NOMINAL' && !c.go && ['LANDING BURN', 'FLIP'].includes(c.phase)) {
       const pf = [p[0] + v[0] * 3, p[1] + v[1] * 3];
       const dT = Math.min(Math.hypot(p[0] - towerC[0], p[1]), segPointDist(p[0], p[1], pf[0], pf[1], towerC[0], towerC[1]));
-      if (dT < 34 && p[2] < 175 && c.phase !== 'FLIP') this.abort('Predicted tower keep-out breach without GO');
+      if (dT < 34 && p[2] < 175 && c.phase !== 'FLIP' && (c.gateDone || this.t - c.tPhase > 1.0)) this.abort('Predicted tower keep-out breach without GO');
     }
     // engine-out recovery: relight a standby engine when thrust is lost / insufficient in powered flight
     if (powered && c.phase !== 'FLIP' && this.prop > 300) {
@@ -617,45 +645,117 @@ class Sim {
       /* ---------------- BELLY-FLOP GLIDE ---------------- */
       case 'BELLY-FLOP': {
         const tgt = c.mode === 'DIVERT' ? [c.abortPt[0], c.abortPt[1], 0] : aim;
-        c.target = tgt;
+        c.target = c.leg === 'FINAL' ? tgt : null;
         const hReq = this.requiredIgnAlt(Math.max(0, -v[2]));
         c.hReq = hReq;
         c.hIgnEff = P.adaptiveIgn ? Math.max(P.ignAlt, hReq) : P.ignAlt;
         if (P.adaptiveIgn && hReq > P.ignAlt && !c.adaptLogged && p[2] < hReq + 300) { c.adaptLogged = true; this.log(`Adaptive relight: raising relight altitude ${P.ignAlt.toFixed(0)} → ${hReq.toFixed(0)} m`, 'warn'); }
-        // catch poll #1 (pre-relight): weather, navigation, tower, propellant — last chance to retarget the glide offshore
-        if (c.mode === 'NOMINAL' && !c.poll1 && p[2] < c.hIgnEff + 2200) {
+        const vhm = Math.hypot(v[0], v[1]);
+        // terminal-velocity calibration, low-passed (τ 8 s): the instantaneous sink rate swings with bank / pitch
+        const vt0m = Math.max(25, -v[2]) * Math.exp(-p[2] / 17000);
+        c.vt0f = c.vt0f ? c.vt0f + (vt0m - c.vt0f) * dt / 8 : vt0m;
+        const tRem = this.timeToAlt(p[2], c.hIgnEff, c.vt0f * Math.exp(p[2] / 17000));
+        c.tRem = tRem;
+        // catch poll #1: weather, navigation, tower, propellant — taken at the turn-back decision (the last point where
+        // the ship can simply keep gliding out over the Gulf), or ~2 km above the relight gate if there is no turn
+        const poll1 = () => {
           c.poll1 = true;
-          const need = this.propForBurn(v, 12, P.holdOffset, m) + P.propReserve * 1000;
+          const need = this.propForBurn([0, 0, -60], 12, P.holdOffset, m) + P.propReserve * 1000;
           const ck = {
             [`Tower winds < ${P.windLimit} m/s`]: towerWindMeas < P.windLimit,
             'Navigation': n.gpsOk,
             'Tower ready': !this.arms.fault,
             'Propellant for catch': this.prop > need,
           };
-          c.checks = ck; c.pollName = 'POLL 1 · PRE-RELIGHT';
+          c.checks = ck; c.pollName = c.leg === 'FINAL' ? 'POLL 1 · PRE-RELIGHT' : 'POLL 1 · TURN-BACK';
           const bad = Object.entries(ck).filter(([k, ok]) => !ok).map(([k]) => k);
-          if (bad.length) this.abort(`Pre-relight catch poll NO-GO (${bad.join(', ')})`);
-          else this.log('Catch poll 1 (pre-relight): GO to continue toward offshore aim point', 'good');
-        }
+          if (bad.length) { this.abort(`${c.leg === 'FINAL' ? 'Pre-relight' : 'Turn-back'} catch poll NO-GO (${bad.join(', ')})`); return false; }
+          this.log(c.leg === 'FINAL' ? 'Catch poll 1 (pre-relight): GO to continue toward offshore aim point' : 'Catch poll 1 (turn-back): GO — banking back toward the tower', 'good');
+          return true;
+        };
+        if (c.mode === 'NOMINAL' && !c.poll1 && c.leg === 'FINAL' && p[2] < c.hIgnEff + 2200) poll1();
         if (p[2] <= c.hIgnEff) {
           for (let i = 0; i < 3; i++) this.startEngine(i);
-          c.tIgn = this.t;
-          this.setPhase('IGNITION', `Raptor relight command at ${p[2].toFixed(0)} m — 3 engines spinning up`);
+          c.tIgn = this.t; c.el0 = Math.asin(clamp(X[2], -1, 1));
+          this.setPhase('IGNITION', `Raptor relight command at ${p[2].toFixed(0)} m — 3 engines spinning up, nose toward the tower`);
           break;
         }
-        // E-guidance (min-energy, final position + final velocity constraint) to the ignition gate
-        const tgo = Math.max(2.5, (p[2] - c.hIgnEff) / Math.max(15, -v[2]));
-        // tail-first arrival speed, cancelled by the flip's thrust kick; aim long by the spin-up drift
-        const vArr = P.flipKick * 112000 / m, lead = vArr * (P.startMean + 0.12);   // flip Δv ∝ 1/mass
-        // the ship drifts with the air mass through spin-up + flip (~1.5 s equivalent): aim upwind using the forecast
-        const wl = this.windMean(300, true);
-        const rf = [tgt[0] + c.heading[0] * lead - 1.5 * wl[0], tgt[1] + c.heading[1] * lead - 1.5 * wl[1]];
-        const vf = [-c.heading[0] * vArr, -c.heading[1] * vArr];
-        let ah = [6 * (rf[0] - p[0]) / (tgo * tgo) - (4 * v[0] + 2 * vf[0]) / tgo,
-                  6 * (rf[1] - p[1]) / (tgo * tgo) - (4 * v[1] + 2 * vf[1]) / tgo, 0];
-        ah = scl(ah, P.glideGain / 0.25);
-        ah = clampLen(ah, G0 * Math.tan(P.glideTiltMax * DEG));
+        const aTurn = G0 * Math.tan(P.turnBank * DEG);
+        const lead = this.flipLead(m);
+        const fin = [-1, 0, 0];                                       // final approach course: westbound, from the sea, along the rails
+        const flipPt = c.mode === 'DIVERT' ? tgt : [aim[0] - fin[0] * lead, aim[1] - fin[1] * lead, aim[2]];
+        // lateral command that turns the velocity vector toward direction dd (turn-rate law, bank-limited)
+        const steer = (dd, k, amax) => {
+          if (vhm < 3) return [0, 0, 0];
+          const vu = [v[0] / vhm, v[1] / vhm], err = Math.atan2(vu[0] * dd[1] - vu[1] * dd[0], vu[0] * dd[0] + vu[1] * dd[1]);
+          const al = clamp(vhm * k * err, -amax, amax);
+          return [-vu[1] * al, vu[0] * al, 0];
+        };
+        let ah;
+        if (c.leg === 'OUTBOUND') {
+          // hold the outbound track (vector field onto the line through the start point)
+          const o = c.outO, od = c.outD, nl = [-od[1], od[0]];
+          const eL = (p[0] - o[0]) * nl[0] + (p[1] - o[1]) * nl[1];
+          const dd = norm([od[0] - nl[0] * eL / 700, od[1] - nl[1] * eL / 700, 0]);
+          ah = steer(dd, 0.12, G0 * Math.tan(P.glideTiltMax * DEG));
+          // energy-managed turn point: turn back when the time left to the relight gate just covers the 180° turn and
+          // the return leg to the flip point (both predicted from the current speed and sink rate)
+          const R = vhm * vhm / (0.85 * aTurn), tTurn = Math.PI * R / Math.max(vhm, 20);
+          // the turn carries the ship ~0.7 R further out before it is pointing home again
+          const dBack = Math.max(0, (p[0] - flipPt[0]) * -fin[0] + (p[1] - flipPt[1]) * -fin[1]) + 0.7 * R;
+          const tBack = dBack / 34 + 6;   // return leg flown at ~34 m/s mean (bleeding to the slow nose-first arrival)
+          c.turnPred = { tTurn, tBack, R };
+          if (p[0] > SITE.coastX + 300 && tRem <= tTurn + tBack) {
+            this.log(`Out over the Gulf ${((p[0] - SITE.coastX) / 1000).toFixed(1)} km offshore at ${(p[2] / 1000).toFixed(1)} km — turn-back point (t_rem ${tRem.toFixed(0)} s = turn ${tTurn.toFixed(0)} s + return ${tBack.toFixed(0)} s)`, 'phase');
+            if (c.mode === 'NOMINAL' && !c.poll1 && !poll1()) break;
+            const toF = [flipPt[0] - p[0], flipPt[1] - p[1]];
+            c.turnSign = (v[0] * toF[1] - v[1] * toF[0]) >= 0 ? 1 : -1;
+            c.leg = 'TURN'; c.turnAcc = 0; c.turnV = [v[0], v[1]];
+            this.log(`Banking ${c.turnSign < 0 ? 'right' : 'left'} at ${P.turnBank.toFixed(0)}° — 180° turn back toward Starbase (R ≈ ${(R / 1000).toFixed(1)} km)`, 'phase');
+          }
+        } else if (c.leg === 'TURN') {
+          // constant-bank turn until the velocity points within ~30° of the flip point, then hand over to E-guidance
+          const vu = [v[0] / Math.max(vhm, 1e-3), v[1] / Math.max(vhm, 1e-3)];
+          ah = [-vu[1] * c.turnSign * aTurn, vu[0] * c.turnSign * aTurn, 0];
+          const toF = norm([flipPt[0] - p[0], flipPt[1] - p[1], 0]);
+          c.turnAcc += Math.abs(Math.atan2(c.turnV[0] * v[1] - c.turnV[1] * v[0], c.turnV[0] * v[0] + c.turnV[1] * v[1])); c.turnV = [v[0], v[1]];
+          if (c.turnAcc > 140 * DEG && vu[0] * toF[0] + vu[1] * toF[1] > Math.cos(30 * DEG)) {
+            c.leg = 'FINAL';
+            this.log(`Turn complete — final approach from the sea, nose-first toward the tower (${(Math.hypot(p[0] - aim[0], p[1] - aim[1]) / 1000).toFixed(1)} km out, ${(p[2] / 1000).toFixed(1)} km up)`, 'phase');
+          }
+        }
+        if (c.leg === 'FINAL') {
+          // E-guidance (min-energy, final position + final velocity constraint) to the flip-start point offshore of the aim:
+          // arrive slowly, nose-first; the flip then pushes the ship toward the tower and the hoverslam brakes it
+          const tgo = Math.max(2.5, tRem);
+          const toT = norm([aim[0] - flipPt[0], aim[1] - flipPt[1], 0]);
+          const dirT = c.mode === 'DIVERT' ? norm([tgt[0] - p[0], tgt[1] - p[1], 0]) : (len(toT) > 0.5 ? toT : [-fin[0], -fin[1], 0]);
+          // the ship drifts with the air mass through spin-up + flip (~1.5 s equivalent): aim upwind using the forecast
+          const wl = this.windMean(300, true);
+          const rf = [flipPt[0] - 1.5 * wl[0], flipPt[1] - 1.5 * wl[1]];
+          const vf = [fin[0] * P.glideArrSpeed, fin[1] * P.glideArrSpeed];
+          if (c.mode === 'DIVERT') { vf[0] = dirT[0] * P.glideArrSpeed; vf[1] = dirT[1] * P.glideArrSpeed; }
+          ah = [6 * (rf[0] - p[0]) / (tgo * tgo) - (4 * v[0] + 2 * vf[0]) / tgo,
+                6 * (rf[1] - p[1]) / (tgo * tgo) - (4 * v[1] + 2 * vf[1]) / tgo, 0];
+          ah = scl(ah, P.glideGain / 0.25);
+          ah = clampLen(ah, G0 * Math.tan(P.glideTiltMax * DEG));
+          c.flipPt = rf;
+        }
         c.ahCmd = ah;
+        // nose-first: the nose follows the velocity on the way out and through the turn, then points at the tower
+        let hdes;
+        if (c.leg === 'FINAL' && c.mode === 'NOMINAL') {
+          const dA = [aim[0] - p[0], aim[1] - p[1]], dl = Math.hypot(dA[0], dA[1]);
+          hdes = dl > 60 ? [dA[0] / dl, dA[1] / dl, 0] : c.heading;
+        } else if (c.leg === 'FINAL') {
+          const dA = [c.abortPt[0] - p[0], c.abortPt[1] - p[1]], dl = Math.hypot(dA[0], dA[1]);
+          hdes = dl > 60 ? [dA[0] / dl, dA[1] / dl, 0] : vhm > 8 ? [v[0] / vhm, v[1] / vhm, 0] : c.heading;
+        } else hdes = vhm > 8 ? [v[0] / vhm, v[1] / vhm, 0] : c.heading;
+        {
+          const h0 = c.heading, ang = Math.atan2(h0[0] * hdes[1] - h0[1] * hdes[0], h0[0] * hdes[0] + h0[1] * hdes[1]);
+          const da = clamp(ang, -7 * DEG * dt, 7 * DEG * dt), cs = Math.cos(da), sn = Math.sin(da);
+          c.heading = norm([h0[0] * cs - h0[1] * sn, h0[0] * sn + h0[1] * cs, 0]);
+        }
         const F = norm([ah[0], ah[1], G0]);
         Zd = scl(F, -1);
         const hh = [c.heading[0], c.heading[1], 0];
@@ -667,22 +767,26 @@ class Sim {
       /* ---------------- ENGINE START ---------------- */
       case 'IGNITION': {
         const hh = norm([c.heading[0], c.heading[1], 0]);
-        const pitchUp = clamp((this.t - c.tIgn) / 2.5, 0, 1) * 25 * DEG;
+        // flaps pitch the nose up ~40° during spin-up: less thrust swings through the horizontal in the flip (smaller push toward
+        // the tower) and the belly, now facing forward, bleeds the approach speed
+        const el0 = Math.max(0, c.el0 || 0), pitchUp = el0 + clamp((this.t - c.tIgn) / 1.8, 0, 1) * Math.max(0, 40 * DEG - el0);
         // keep steering toward the flip-start aim point while the engines spin up (cross-track via bank)
         const tgtI = c.mode === 'DIVERT' ? [c.abortPt[0], c.abortPt[1], 0] : aim;
-        const vArrI = P.flipKick * 112000 / m, tsp = Math.max(0.8, P.startMean - (this.t - c.tIgn));
+        // nose-first: the heading points at the tower; the flip will push the ship that way, so hold the flip point short of it
+        const vA = P.glideArrSpeed, tsp = Math.max(0.8, P.startMean - (this.t - c.tIgn));
+        const leadF = Math.max(0, this.flipLead(m) - vA * (P.startMean + 0.12));
         const wlI = this.windMean(300, true);
-        const rfI = [tgtI[0] + c.heading[0] * vArrI * 0.25 - 1.5 * wlI[0], tgtI[1] + c.heading[1] * vArrI * 0.25 - 1.5 * wlI[1]];
-        const vfI = [-c.heading[0] * vArrI, -c.heading[1] * vArrI];
+        const rfI = [tgtI[0] - c.heading[0] * leadF - 1.5 * wlI[0], tgtI[1] - c.heading[1] * leadF - 1.5 * wlI[1]];
+        const vfI = [c.heading[0] * vA, c.heading[1] * vA];
         let ahI = [6 * (rfI[0] - p[0] - v[0] * tsp) / (tsp * tsp) + 2 * (v[0] - vfI[0]) / tsp, 6 * (rfI[1] - p[1] - v[1] * tsp) / (tsp * tsp) + 2 * (v[1] - vfI[1]) / tsp, 0];
         const side = norm(cross(up, hh));
         const aCross = clamp(dot(ahI, side), -G0 * Math.tan(P.glideTiltMax * DEG), G0 * Math.tan(P.glideTiltMax * DEG));
         Zd = norm(add(scl(up, -G0), scl(side, -aCross)));
         Xd = norm(add(scl(hh, Math.cos(pitchUp)), scl(up, Math.sin(pitchUp))));
-        Xd = norm(sub(Xd, scl(Zd, dot(Xd, Zd))));
+        Zd = norm(sub(Zd, scl(Xd, dot(Zd, Xd))));          // keep the commanded pitch-up: the belly follows the nose
         Yh = cross(Zd, Xd);
-        maxRate = 15 * DEG; wn = P.attBW * 0.8;
-        flapBias = [0.15, 0.15, 0.9, 0.9];
+        maxRate = 22 * DEG; wn = P.attBW * 0.8;
+        flapBias = [0.95, 0.95, 0.1, 0.1];   // forward flaps out, aft flaps tucked: belly airflow lifts the nose, the tail swings down
         const tLimit = P.startMean + 3 * P.startSigma + 1.2;
         if (nRun >= 1 && this.thrustTotal > 0.25 * VEH.T_NOM) this.setPhase('FLIP', 'Flip maneuver — gimbal + flaps rotating to vertical');
         if (this.t - c.tIgn > tLimit) {
@@ -745,17 +849,17 @@ class Sim {
           else if (c.phase === 'TOWER DIVERT' || c.go) { rf = catchP; vf = [0, 0, -P.gateSink]; }
           else { rf = aim; vf = [0, 0, -P.gateSink]; }
           // safely offshore the splash point no longer matters: just null the drift, vertical braking gets the thrust
-          if (c.mode === 'DIVERT' && p[0] > SITE.coastX + 25 && !c.nearT && Math.hypot(rf[0] - p[0], rf[1] - p[1]) > 15) {
+          if (c.mode === 'DIVERT' && p[0] > SITE.coastX + 25 && v[0] > -2 && !c.nearT && Math.hypot(rf[0] - p[0], rf[1] - p[1]) > 15) {
             const tq = Math.min(c.tgo || 5, 6) * 0.6;
-            rf = [p[0] + v[0] * tq, p[1] + v[1] * tq, rf[2]]; tiltLim = 12;
+            rf = [Math.max(SITE.coastX + 30, p[0] + v[0] * tq), p[1] + v[1] * tq, rf[2]]; tiltLim = 12;
           }
           c.target = rf;
-          aT = this.eGuidance(p, v, rf, vf, aAero, c.phase === 'FLIP' ? 10 : tiltLim, c.mode === 'DIVERT' ? 20 : 40);
+          aT = this.eGuidance(p, v, rf, vf, aAero, tiltLim, c.mode === 'DIVERT' ? 20 : 40);
           // gate reached -> terminal descent
           if (c.phase !== 'FLIP' && !c.nearT && (c.tgo < 1.5 || p[2] < rf[2] + 6)) {
             if (c.mode === 'DIVERT') { if (!c.divTerm) { c.divTerm = true; this.log('Divert gate reached — terminal descent to the water', 'warn'); } }
             else if (c.phase === 'TOWER DIVERT') {
-              if (Math.abs(p[0] - cp0[0]) > 7 || Math.abs(p[1] - cp0[1]) > 4) this.abort(`Arrived at catch gate ${ec.toFixed(1)} m off-centre`);
+              if (Math.abs(p[0] - cp0[0]) > 11 || Math.abs(p[1] - cp0[1]) > 5) this.abort(`Arrived at catch gate ${ec.toFixed(1)} m off-centre`);
               else { this.setPhase('CATCH', 'Catch gate: single engine, chopsticks closing, terminal sink into the arms'); this.arms.cmd = 0; c.hInt = [0, 0]; }
             }
           }
@@ -778,7 +882,7 @@ class Sim {
           const tdw = qrot(q, norm([1, Math.tan(c.gTrim[0]), Math.tan(c.gTrim[1])]));
           Xd = norm(add(Xd, sub(X, tdw)));
         }
-        if (c.phase === 'FLIP') { Yh = Yb; maxRate = 30 * DEG; wn = P.attBW; flapBias = [0.1, 0.1, 1, 1]; }
+        if (c.phase === 'FLIP') { Yh = Yb; maxRate = 45 * DEG; wn = P.attBW; flapBias = [0.1, 0.1, 1, 1]; }
         else { Yh = [0, Yb[1] >= 0 ? 1 : -1, 0]; // gain-schedule the attitude loop on available gimbal authority (∝ thrust): avoids gimbal-saturation limit cycles
           const auth = clamp((this.thrustTotal || VEH.T_NOM) / 1.6e6, 0.45, 1.3);
           maxRate = (c.phase === 'CATCH' ? 12 : 22) * DEG * Math.min(1, auth); wn = P.attBW * auth; flapBias = [0.2, 0.2, 0.55, 0.55]; }
@@ -788,19 +892,31 @@ class Sim {
         c.thrNeed = need / VEH.T_NOM;
         const tilt = Math.acos(clamp(dot(X, Xd), -1, 1));
         c.attErr = tilt;
-        if (c.phase === 'FLIP' && X[2] > 0.9 && this.t - c.tPhase > 1.0) this.setPhase(c.mode === 'DIVERT' ? 'DIVERT' : c.go ? 'TOWER DIVERT' : 'LANDING BURN', c.go ? 'Flip complete — hoverslam diverting into the tower' : 'Flip complete — hoverslam toward offshore aim point');
-        if (c.phase !== 'FLIP' && nRun >= 2) {
-          // keep two engines for authority through the divert; single engine only for the terminal sink (or if overbraking)
-          const overbrake = c.phase === 'TOWER DIVERT' ? 0.8 : 1.03;   // tolerate mild overbraking in the divert to keep 2-engine gimbal authority
-          const tooMuch = (['CATCH'].includes(c.phase) || c.divTerm) && need < (nRun - 1) * VEH.T_NOM * 0.75 || need < nRun * VEH.T_NOM * P.minThrottle * overbrake;
-          if (tooMuch && this.t - (c.lastShut || 0) > 0.6) {
+        if (c.phase === 'FLIP' && X[2] > Math.cos((P.maxTilt + 4) * DEG) && ((X[0] * v[0] + X[1] * v[1] <= 0 && Math.hypot(w[1], w[2]) < 15 * DEG) || this.t - c.tPhase > 3.5) && this.t - c.tPhase > 1.0) this.setPhase(c.mode === 'DIVERT' ? 'DIVERT' : c.go ? 'TOWER DIVERT' : 'LANDING BURN', c.go ? 'Flip complete — hoverslam diverting into the tower' : 'Flip complete — hoverslam toward offshore aim point');
+        // suicide-burn engine schedule (Flight 15: 3 → 2 about 3 s after the flip, 2 → 1 about a second before the catch):
+        //  3 → 2 once the flip is done and two engines can fly the braking demand without saturating;
+        //  2 → 1 only at the catch / splash gate (or if two engines at minimum throttle would over-brake with no lateral speed left)
+        if (c.phase !== 'FLIP' && nRun >= 2 && this.t - (c.lastShut || 0) > 0.6) {
+          const vhN = Math.hypot(v[0], v[1]);
+          let drop = false, why = '';
+          if (nRun === 3) { drop = this.t - c.tPhase > 0.4 && need < 2 * VEH.T_NOM * 0.9; why = 'braking demand within two-engine authority, burn on 2'; }
+          else {
+            const term = c.phase === 'CATCH' || c.divTerm;
+            // keep both engines (lateral authority) while still translating; drop early only if over-braking with nothing left to brake
+            drop = term ? need < VEH.T_NOM * 0.9 : need < 2 * VEH.T_NOM * P.minThrottle * 0.8 && ((vhN < 8 && v[2] > -6) || (v[2] > 1.5 && vhN < 15));
+            why = term ? 'catch gate — final descent on single engine' : 'over-braking on two — single engine';
+          }
+          if (drop) {
             const idx = this.engines.map((e, i) => e.st === 'running' ? i : -1).filter(i => i >= 0).pop();
             c.lastShut = this.t;
-            this.shutdownEngine(idx, nRun === 3 ? 'flip complete, burn on 2' : 'final descent on single engine');
+            this.shutdownEngine(idx, why);
           }
         }
         let thr = nRun > 0 ? need / (nRun * VEH.T_NOM) : 1;
-        if (c.phase === 'FLIP' && nRun > 0) thr = Math.max(thr, 3 * P.minThrottle / nRun);   // engine-out: keep the flip's braking kick
+        // flip at low throttle: gimbal + flaps rotate the ship; less thrust swinging through the horizontal = smaller push toward the tower
+        // (guidance still sets the vertical braking within a low throttle band, so the flip ends at a consistent sink rate)
+        // during the rotation only the vertical share of the thrust brakes the sink: size the throttle on that
+        if (c.phase === 'FLIP' && nRun > 0) thr = clamp(m * aT[2] / Math.max(0.35, X[2]) / (nRun * VEH.T_NOM), Math.min(1, 3 * P.minThrottle / nRun), Math.min(1, 3 * 0.75 / nRun));
         for (const e of this.engines) e.cmd = clamp(thr, P.minThrottle, 1);
         if (c.phase !== 'FLIP' && tilt > 50 * DEG) { c.locT += dt; if (c.locT > 2 && !c.locLogged) { c.locLogged = true; this.log('LOSS OF ATTITUDE CONTROL', 'crit'); } } else c.locT = 0;
 
@@ -813,6 +929,11 @@ class Sim {
         // ---- divert gate: single GO/NO-GO decision shortly after the flip
         if (c.phase === 'LANDING BURN' && c.mode === 'NOMINAL' && !c.gateDone && this.t - c.tPhase > 0.3 && !this.engines.some(e => e.st === 'starting')) this.divertGate(p, v, X, w, m, ec);
 
+        // ---- chopsticks start closing once the ship is centred in the arms' mouth on the way down (they take ~2 s)
+        if (c.phase === 'TOWER DIVERT' && c.mode === 'NOMINAL' && this.arms.cmd !== 0) {
+          const pinA = p[2] - this.pinContactZ();
+          if (pinA < 30 && Math.abs(p[1] - cp0[1]) < 2.5 && Math.abs(p[0] - cp0[0]) < 8 && Math.hypot(v[0], v[1]) < 4) { this.arms.cmd = 0; this.log('Chopsticks closing around the ship', 'phase'); }
+        }
         // ---- catch phase monitors & load transfer
         if (c.phase === 'CATCH') {
           const ecT = Math.hypot(SITE.catchPt[0] - this.p[0], SITE.catchPt[1] - this.p[1]);
@@ -846,6 +967,9 @@ class Sim {
     if (c.phase === 'BELLY-FLOP' || c.phase === 'IGNITION') c.attErr = len(e);
     const zeta = 0.9, kp = wn * wn, kd = 2 * zeta * wn;
     let wdes = clampLen(scl(e, kp / kd), maxRate);
+    // powered flight: roll only lines the catch pins up with the arms — keep it slow, otherwise a fast roll spins the
+    // body-frame pitch/yaw errors faster than the gimbal loop can follow (coning)
+    if (!['BELLY-FLOP', 'IGNITION', 'FLIP'].includes(c.phase)) wdes[0] = clamp(wdes[0], -3 * DEG, 3 * DEG);
     const I = this.inertia(m);
     if (c.phase === 'BELLY-FLOP') c.integ = add(c.integ, scl(e, dt * 0.15));
     c.integ = clampLen(c.integ, 0.2);
@@ -903,18 +1027,60 @@ class Sim {
   eGuidance(p, v, rf, vf, aAero, tiltLim, tgoMax) {
     const c = this.ctrl;
     const dz = p[2] - rf[2], vd = -v[2], vfd = -vf[2];
-    const tgoV = (dz > 0.3 && vd + vfd > 1) ? 2 * dz / (vd + vfd) : 3 + Math.abs(dz) / 2;
+    // stopped (or climbing) well above the gate: fly back down instead of creeping — the hoverslam never hovers
+    const vdE = dz > 3 ? Math.max(vd, Math.min(20, 0.45 * dz)) : vd;
+    const tgoV = (dz > 0.3 && vdE + vfd > 1) ? 2 * dz / (vdE + vfd) : 3 + Math.abs(dz) / 2;
+    // vertical-only hoverslam thrust acceleration: sets the lateral braking authority (no feedback through the coupled tgo)
+    c.aV = G0 + Math.max(0, vd - vfd) / Math.max(0.8, tgoV);
     // lateral: braking-distance-aware velocity law (robust to the ~1 s thrust-vector lag)
     const e = [rf[0] - p[0], rf[1] - p[1]], d = Math.hypot(e[0], e[1]) || 1e-6;
     const aBr = this.lateralBrake(tiltLim);
     const tLat = this.lateralTime(d, (v[0] * e[0] + v[1] * e[1]) / d, aBr);
     // couple the channels: the vertical hoverslam stretches if the lateral divert needs longer
     // couple the channels (lateral finishes ~2 s before the vertical gate) — except an over-water divert, which just hoverslams
-    const overWater = c.mode === 'DIVERT' && p[0] > SITE.coastX + 12 && !c.nearT;
-    const tgo = clamp(overWater || c.nearT ? tgoV : Math.max(tgoV, tLat + 2.0), 0.8, tgoMax);
-    c.tgo = tgo; c.tLat = tLat;
+    const overWater = c.mode === 'DIVERT' && p[0] > SITE.coastX + 12 && v[0] > -2 && !c.nearT;
+    // multi-engine suicide burn: only a small allowance (the single-engine terminal descent absorbs the residual)
+    // suicide burn on 2–3 engines (nominal, toward the tower): lateral E-guidance on the SAME time-to-go as the vertical
+    // constant-deceleration stop, so both channels arrive at the gate together. Stretch only if the tilt can't deliver it.
+    const sb = this.nRunning() >= 2 && !overWater;
+    let tgo;
+    if (sb) {
+      const aCap = this.lateralCap(this.massEst());
+      // the lateral channel finishes ~1.2 s before the vertical gate (absorbs the ~1 s thrust-vector / attitude lag)
+      const latReq = tg => { const tl = Math.max(1.0, tg - 1.2), kp = Math.min(6 / (tl * tl), 0.35), kd = Math.min(4 / tl, 0.9); return Math.hypot(kp * e[0] - kd * v[0], kp * e[1] - kd * v[1]); };
+      tgo = Math.max(1.0, tgoV);
+      for (let k = 0; k < 6 && latReq(tgo) > aCap; k++) tgo *= 1.12;
+      tgo = clamp(tgo, 0.8, tgoMax);
+      c.latReq = latReq(Math.max(1.0, tgoV)); c.latCap = aCap;
+    } else tgo = clamp(overWater || c.nearT ? tgoV : Math.max(tgoV, tLat + 2.0), 0.8, tgoMax);
+    c.tgo = tgo; c.tLat = sb ? tgo : tLat;
     const az = 6 * (rf[2] - p[2]) / (tgo * tgo) - (4 * v[2] + 2 * vf[2]) / tgo;
-    const vSq = Math.sqrt(2 * aBr * d), vmag = Math.min(22, 0.3 * d, vSq);   // linear zone: wn≈0.42, ζ≈0.7 with the velocity loop
+    if (sb) {
+      // gains bounded: near the gate this becomes a well-damped PD (ωn ≈ 0.6 rad/s, ζ ≈ 0.76) — stable with the ~1 s
+      // thrust-vector / attitude lag (unbounded E-guidance gains 6/t², 4/t drive a circular guidance–attitude oscillation)
+      const tl = Math.max(1.0, tgo - 1.2), kpL = Math.min(6 / (tl * tl), 0.35), kdL = Math.min(4 / tl, 0.9);
+      let aL = [kpL * e[0] - kdL * v[0], kpL * e[1] - kdL * v[1]];
+      // during the flip the thrust already pushes the ship toward the tower: lean back just enough to hand over at the
+      // divert's natural starting speed (1.5·e/t, zero initial E-guidance acceleration), so afterwards it only brakes
+      if (c.phase === 'FLIP') {
+        const vr = clampLen([1.2 * e[0] / tl, 1.2 * e[1] / tl, 0], 15); aL = [-1.2 * (v[0] - vr[0]), -1.2 * (v[1] - vr[1])];
+        // keep the flip planar (nose swings straight up through vertical in the approach plane): little cross-plane command
+        const hd = c.heading, al = aL[0] * hd[0] + aL[1] * hd[1], ac = clamp(-aL[0] * hd[1] + aL[1] * hd[0], -2, 2);
+        aL = [al * hd[0] - ac * hd[1], al * hd[1] + ac * hd[0]];
+      }
+      if (!c.go && p[2] < 175) {     // tower keep-out repulsion before GO
+        const tx = (SITE.tower.x0 + SITE.tower.x1) / 2, dx = p[0] - tx, dy = p[1], dtw = Math.hypot(dx, dy) || 1;
+        if (dtw < 60) { const k = (60 - dtw) * 0.15; aL = [aL[0] + dx / dtw * k, aL[1] + dy / dtw * k]; }
+      }
+      let aT = [aL[0] - aAero[0], aL[1] - aAero[1], az + G0 - aAero[2]];
+      if (aT[2] < 0.3 * G0) aT[2] = 0.3 * G0;
+      const hmag = Math.hypot(aT[0], aT[1]), lim = aT[2] * Math.tan(tiltLim * DEG);
+      if (hmag > lim) { aT[0] *= lim / hmag; aT[1] *= lim / hmag; }
+      return aT;
+    }
+    // linear zone: wn≈0.42, ζ≈0.7 with the velocity loop on one engine; stiffer and faster with two or more lit
+    const multi = this.nRunning() >= 2;
+    const vSq = Math.sqrt(2 * aBr * d), vmag = Math.min(multi ? 30 : 22, (multi ? 0.4 : 0.3) * d, vSq);
     let vh = [e[0] / d * vmag, e[1] / d * vmag];
     // feed-forward the braking profile's own deceleration so the loop doesn't need a big tracking error to brake
     const vAl = (v[0] * e[0] + v[1] * e[1]) / d;
@@ -931,7 +1097,19 @@ class Sim {
     if (hmag > lim) { aT[0] *= lim / hmag; aT[1] *= lim / hmag; }
     return aT;
   }
-  lateralBrake(tiltLim) { return 0.42 * G0 * Math.tan(tiltLim * DEG); }
+  // lateral braking authority: on one engine ≈ 0.42·g·tan(tilt) (gimbal-limited, ~1 s thrust-vector lag);
+  // with two or more engines lit, plan on ~45 % of the available thrust acceleration tilted to the limit
+  lateralBrake(tiltLim) {
+    const n = this.nRunning() || this.nLit();
+    const base = 0.42 * Math.tan(tiltLim * DEG) * clamp(this.ctrl.aV || G0, G0, 2.4 * G0);
+    if (n < 2) return base;
+    const aCap = n * VEH.T_NOM * 0.9 / this.massEst();
+    return Math.max(base, 0.45 * aCap * Math.sin(tiltLim * DEG));
+  }
+  // peak lateral acceleration of an E-guidance divert (arrive at rest) from p, v to target r in time tg
+  lateralReq(p, v, r, tg) { tg = Math.max(1, tg); const ex = r[0] - p[0], ey = r[1] - p[1]; return Math.hypot(6 * ex / (tg * tg) - 4 * v[0] / tg, 6 * ey / (tg * tg) - 4 * v[1] / tg); }
+  // lateral acceleration two engines can give at the tilt limit while still carrying the vertical braking (85 % margin)
+  lateralCap(m) { return 0.85 * Math.sin(this.P.maxTilt * DEG) * 2 * VEH.T_NOM * 0.95 / m; }
   // time for a rest-to-rest lateral move of d metres at braking accel aBr, credited for velocity already toward the target
   lateralTime(d, v0, a) {
     // exact minimum time (bang-bang, ±a) to travel d and arrive at rest, from initial speed v0 along the line
@@ -950,7 +1128,7 @@ class Sim {
     const tgoV = dz > 0 && vd + P.gateSink > 1 ? 2 * dz / (vd + P.gateSink) : 3;
     const tx = clamp(p[0], SITE.catchPt[0] - P.railWindow, SITE.catchPt[0] + P.railWindow), ty = SITE.catchPt[1];
     const tLat = this.lateralTime(ec, ((tx - p[0]) * v[0] + (ty - p[1]) * v[1]) / Math.max(1e-6, ec), this.lateralBrake(P.maxTilt));
-    const tgo = Math.max(tgoV, tLat);
+    const tgo = Math.max(1, tgoV);
     const need = this.propForBurn(v, tgo, ec, m) + P.propReserve * 1000;
     c.propNeedCatch = need;
     const ck = {
@@ -958,7 +1136,7 @@ class Sim {
       'Navigation': this.nav.gpsOk,
       [`Tower winds < ${P.windLimit} m/s`]: c.towerWind < P.windLimit,
       'Tower ready': !this.arms.fault && this.arms.a > 0.95,
-      'Divert time ≤ burn time': tLat + 2.0 < tgoV * 1.6,
+      'Lateral divert within tilt authority': this.lateralReq(p, v, [tx, ty], 1.8 * tgoV) < this.lateralCap(m),
       'Propellant margin': this.prop > need,
       'Attitude control': c.locT === 0 && len(w) < 45 * DEG,
     };

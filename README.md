@@ -2,7 +2,7 @@
 
 **▶ Play it in your browser: https://shockproductions.github.io/starship-catch-sim/** (desktop and phone)
 
-A live simulation of a Starship upper stage returning to the launch site. It glides belly-first, relights its Raptors, flips, flies a hoverslam into the tower and is caught by the chopsticks. Everything runs in real time in the browser, so you can change any parameter in the middle of a run and watch the flight computer react. Nothing is precomputed.
+A live simulation of a Starship upper stage returning to the launch site. It glides belly-first out over the Gulf, turns back toward the coast, comes in nose-first from the sea, relights its Raptors, flips toward the tower, flies a hoverslam into the tower and is caught by the chopsticks. Everything runs in real time in the browser, so you can change any parameter in the middle of a run and watch the flight computer react. Nothing is precomputed.
 
 ## What's simulated
 
@@ -17,10 +17,12 @@ A live simulation of a Starship upper stage returning to the launch site. It gli
 
 | Phase | Guidance / control |
 |---|---|
-| Belly-flop | E-guidance to the relight gate. Steering is done by banking and pitching the ship. The aim point leads to account for the flip's braking kick and leans upwind using the forecast. |
-| Ignition / flip | 3 engines; flaps pitch the nose up, then gimbal and flaps rotate the ship to vertical. |
-| Landing burn | Continuous **hoverslam**: vertical constant-deceleration E-guidance with no hovering. It aims just offshore of the tower until the divert gate. |
-| Tower divert | On GO, the target moves into the arms. Lateral control uses a braking-distance-aware law with feed-forward, and the vertical timing is tied to how long the lateral move needs. |
+| Belly-flop · outbound | The ship glides belly-first, nose leading, out past the coast over the Gulf, holding its outbound track. |
+| Belly-flop · turn-back | A constant-bank turn (25° by default) reverses the ship over the water. Catch poll 1 runs here: a NO-GO means a late-reentry splash in the Gulf, with no turn toward land. |
+| Belly-flop · final | Westbound glide from the sea, along the rails, nose toward the tower. E-guidance flies it to a flip point offshore; the lead covers the flip's push toward the tower and leans upwind using the forecast. |
+| Ignition / flip | 3 engines relight. The flaps pitch the nose up, then gimbal and flaps swing the tail down and the nose up through vertical. Because the ship arrives nose-first, the flip thrust pushes it **toward** the tower, and it leans back to brake. |
+| Landing burn | Continuous suicide burn (**hoverslam**): vertical constant-deceleration E-guidance with no hovering. It aims just offshore of the tower until the divert gate. |
+| Tower divert | On GO, the target moves into the arms. **3 → 2 engines** as soon as two can carry the braking. Lateral and vertical channels share one time-to-go, with lateral gains bounded so the ~1 s attitude lag can't set up an oscillation. |
 | Catch | Single engine, arms closing, slow sink onto the rails. Commit point 6 m above the rails; engines cut on pin contact. |
 
 **Attitude control** uses a rate-limited PD controller whose gain scales with available thrust. Torque is split between the engine gimbal, a regularised least-squares allocation across the four flaps, and RCS for whatever is left. The thrust direction is steered, not just the body axis, so steady gimbal trim doesn't push the ship sideways.
@@ -36,7 +38,22 @@ A live simulation of a Starship upper stage returning to the launch site. It gli
 
 Every abort ends in a hoverslam into the water offshore.
 
-The propellant budget is tight on purpose. With 11 t in the header tanks, a nominal catch finishes with about 1.5 t left.
+Vehicle numbers follow the V3 ship (Raptor 3, ~2.75 MN sea-level thrust, 130 t dry, 16 t landing propellant).
+
+## How it compares with real catches
+
+Flight 15 (Ship 42, November 2026) was the first ship caught by the tower. The approach the sim flies is based on it: out over the Gulf north of South Padre Island, a turn back, then in from the sea. The landing burn on the public timeline:
+
+| | Flight 15 (approx.) | This sim (40-seed Monte-Carlo, from relight command) | Before this update |
+|---|---|---|---|
+| 3 engines | ~5 s | 6.3 s | 5.3 s |
+| 2 engines | ~6 s | 5.0 s | 2.3 s |
+| 1 engine | ~1 s | 9.0 s | 14.4 s |
+| Whole burn | ~12 s | ~20 s | ~22 s |
+
+The sim's final single-engine phase is still much longer than the real one: it includes the slow sink onto the rails and the last few metres of lateral alignment. Flight 16 (December 2026) caught both the booster and the ship. The ship came in belly-first and flipped upright for the catch, the same sequence the sim flies.
+
+Sources: Wikipedia's *Starship flight 15* article (landing-burn timeline), Scientific American's Flight 16 coverage, teslanorth.com's Flight 15 trajectory preview, and r/SpaceXLounge discussion of the 3-to-2 engine landing burn.
 
 ## Things to try
 
@@ -44,7 +61,8 @@ The propellant budget is tight on purpose. With 11 t in the header tanks, a nomi
 - **Engine start timing:** raise *Spin-up time σ*. The flip-end point scatters, the divert gate starts saying NO-GO, and diverts go offshore.
 - **Relight altitude:** drop it to 300 m. The adaptive fail-safe saves you; switch it off and you lose the vehicle.
 - **Faults:** inject a Raptor failure, a jammed flap, GPS loss or an arm fault mid-approach.
-- **Weather:** set the wind above the catch limit and watch poll 1 retarget the glide offshore.
+- **Weather:** set the wind above the catch limit and watch poll 1 at the turn-back send the ship into the Gulf.
+- **Approach geometry:** change *Gulf turn-back bank*, *Start course* and *Start crossrange* to reshape the turn.
 
 Keyboard: `Space` pause, `R` restart seed, `N` next seed, `+`/`-` speed, `1`–`5` cameras.
 URL options: `?seed=7&ff=120&cam=pad` (`ff` = fast-forward seconds).
