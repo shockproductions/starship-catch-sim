@@ -340,7 +340,7 @@ class Sim {
     for (let i = 0; i < 2; i++) this.gimbal[i] += clamp(this.gimbalCmd[i] - this.gimbal[i], -VEH.GIMBAL_RATE * dt, VEH.GIMBAL_RATE * dt);
     const rl = Math.min(1, dt / 0.05);
     for (let i = 0; i < 3; i++) this.rcs[i] += (this.rcsCmd[i] - this.rcs[i]) * rl;
-    if (!this.arms.fault) this.arms.a += clamp(this.arms.cmd - this.arms.a, -0.45 * dt, 0.45 * dt);
+    if (!this.arms.fault) this.arms.a += clamp(this.arms.cmd - this.arms.a, (this.armPush || 0) > 1.5e5 ? 0 : -0.45 * dt, 0.45 * dt);
 
     // ---- engines
     let T = 0, mdot = 0;
@@ -378,7 +378,7 @@ class Sim {
 
     // ---- contacts with tower arms
     const wW = qrot(this.q, this.w);
-    this.armLoad = 0;
+    this.armLoad = 0; this.armPush = 0;
     const segs = this.armSegs();
     const zA = P.armHeight;
     const addPointForce = (pt, F) => { Fw = add(Fw, F); tau = add(tau, qrotInv(this.q, cross(sub(pt, this.p), F))); };
@@ -399,7 +399,8 @@ class Sim {
             const vn = dot(ptVel(c), n);
             if (!this.armContact && vn < -4.5 && !this.done) this.crash(`Arm strike at ${(-vn).toFixed(1)} m/s`);
             this.armContact = true;
-            const fmag = Math.max(0, 4e6 * pen - 6e5 * vn);
+            const fmag = Math.max(0, 4e6 * pen - 1.6e6 * vn);
+            this.armPush += fmag;
             addPointForce(c, scl(n, fmag));
           }
         }
@@ -818,6 +819,14 @@ class Sim {
 
         let tiltLim = P.maxTilt;
         const ec = Math.hypot(catchP[0] - p[0], catchP[1] - p[1]);
+        // lag compensation for the terminal lateral loops: the thrust vector reaches a new lean ~0.8 s after it is
+        // commanded (attitude loop + gimbal), which made the low-altitude position loop circle around the target.
+        // Close the loop on the horizontal state predicted one lag ahead, using the thrust direction the ship has NOW.
+        const tauL = 0.6, aThr = (this.thrustTotal || 0) / m;
+        const aHn = [aThr * X[0] + aAero[0], aThr * X[1] + aAero[1]];
+        const pL = [p[0] + v[0] * tauL + 0.5 * aHn[0] * tauL * tauL, p[1] + v[1] * tauL + 0.5 * aHn[1] * tauL * tauL, p[2]];
+        const vL = [v[0] + aHn[0] * tauL, v[1] + aHn[1] * tauL, v[2]];
+        const lagComp = c.mode === 'NOMINAL' && (c.phase === 'CATCH' || c.phase === 'TOWER DIVERT');
         if (c.phase === 'CATCH' || (c.mode === 'DIVERT' && c.divTerm)) {
           // ---- terminal descent: precise horizontal hold + rate-limited sink into the arms / water
           // terminal: hold the along-rail position captured at the gate (rails tolerate it); centre across the arms
@@ -825,12 +834,13 @@ class Sim {
           const tp = c.phase === 'CATCH' ? [c.catchX, cp0[1], cp0[2]] : [c.abortPt[0], c.abortPt[1], 0];
           const zc = c.phase === 'CATCH' ? this.pinContactZ() - 1.0 : this.splashZ() - 3;
           // over open water a divert just nulls its drift; near the coast it still pushes offshore
-          const eh = c.phase === 'CATCH' || p[0] < SITE.coastX + 25 ? [tp[0] - p[0], tp[1] - p[1]] : [0, 0];
+          const pc = lagComp ? pL : p, vc = lagComp ? vL : v;
+          const eh = c.phase === 'CATCH' || p[0] < SITE.coastX + 25 ? [tp[0] - pc[0], tp[1] - pc[1]] : [0, 0];
           c.hInt = c.hInt || [0, 0];
           // conditional integration (anti-windup): only once converged near the centreline
           if (c.phase === 'CATCH' && Math.hypot(eh[0], eh[1]) < 2 && Math.hypot(v[0], v[1]) < 1) c.hInt = [clamp(c.hInt[0] + eh[0] * dt, -5, 5), clamp(c.hInt[1] + eh[1] * dt, -5, 5)];
-          tiltLim = 10;   // single-engine gimbal authority: gentle PD (wn ~0.6 rad/s) + slow integral
-          let ah = [0.35 * eh[0] - 1.1 * v[0] + 0.06 * c.hInt[0], 0.35 * eh[1] - 1.1 * v[1] + 0.06 * c.hInt[1]];
+          tiltLim = 10;   // single-engine gimbal authority: gentle, well-damped PD (wn ~0.46 rad/s, ζ ~0.7) + slow integral
+          let ah = [0.21 * eh[0] - 0.66 * vc[0] + 0.06 * c.hInt[0], 0.21 * eh[1] - 0.66 * vc[1] + 0.06 * c.hInt[1]];
           const amax = G0 * Math.tan(tiltLim * DEG); const hm = Math.hypot(ah[0], ah[1]); if (hm > amax) ah = [ah[0] * amax / hm, ah[1] * amax / hm];
           const vzd = -clamp(0.4 * (p[2] - zc), P.termRate, c.phase === 'CATCH' ? 2.5 : 4);
           const az = 2.2 * (vzd - v[2]);
@@ -854,7 +864,7 @@ class Sim {
             rf = [Math.max(SITE.coastX + 30, p[0] + v[0] * tq), p[1] + v[1] * tq, rf[2]]; tiltLim = 12;
           }
           c.target = rf;
-          aT = this.eGuidance(p, v, rf, vf, aAero, tiltLim, c.mode === 'DIVERT' ? 20 : 40);
+          aT = lagComp ? this.eGuidance(pL, vL, rf, vf, aAero, tiltLim, 40) : this.eGuidance(p, v, rf, vf, aAero, tiltLim, c.mode === 'DIVERT' ? 20 : 40);
           // gate reached -> terminal descent
           if (c.phase !== 'FLIP' && !c.nearT && (c.tgo < 1.5 || p[2] < rf[2] + 6)) {
             if (c.mode === 'DIVERT') { if (!c.divTerm) { c.divTerm = true; this.log('Divert gate reached — terminal descent to the water', 'warn'); } }
@@ -932,7 +942,8 @@ class Sim {
         // ---- chopsticks start closing once the ship is centred in the arms' mouth on the way down (they take ~2 s)
         if (c.phase === 'TOWER DIVERT' && c.mode === 'NOMINAL' && this.arms.cmd !== 0) {
           const pinA = p[2] - this.pinContactZ();
-          if (pinA < 30 && Math.abs(p[1] - cp0[1]) < 2.5 && Math.abs(p[0] - cp0[0]) < 8 && Math.hypot(v[0], v[1]) < 4) { this.arms.cmd = 0; this.log('Chopsticks closing around the ship', 'phase'); }
+          const yP = p[1] - cp0[1] + v[1] * 1.5;     // where it will be across the arms by the time they're mostly shut
+          if (pinA < 30 && Math.abs(p[1] - cp0[1]) < 1.5 && Math.abs(yP) < 1.2 && Math.abs(p[0] - cp0[0]) < 6 && Math.hypot(v[0], v[1]) < 2.0) { this.arms.cmd = 0; this.log('Chopsticks closing around the ship', 'phase'); }
         }
         // ---- catch phase monitors & load transfer
         if (c.phase === 'CATCH') {
@@ -1090,7 +1101,9 @@ class Sim {
       if (dt < 60) { const k = (60 - dt) * 0.25; vh = [vh[0] + dx / dt * k, vh[1] + dy / dt * k]; }
       const vm = Math.hypot(vh[0], vh[1]); if (vm > 14) vh = [vh[0] * 14 / vm, vh[1] * 14 / vm];
     }
-    const a = [0.6 * (vh[0] - v[0]) + ff * e[0] / d, 0.6 * (vh[1] - v[1]) + ff * e[1] / d, az];
+    // single engine at the tower: softer velocity loop (less lean, no ringing as the ship settles over the arms)
+    const kl = !multi && c.phase === 'TOWER DIVERT' && c.mode === 'NOMINAL' ? 0.45 : 0.6;
+    const a = [kl * (vh[0] - v[0]) + ff * e[0] / d, kl * (vh[1] - v[1]) + ff * e[1] / d, az];
     let aT = [a[0] - aAero[0], a[1] - aAero[1], a[2] + G0 - aAero[2]];
     if (aT[2] < 0.3 * G0) aT[2] = 0.3 * G0;
     const hmag = Math.hypot(aT[0], aT[1]), lim = aT[2] * Math.tan(tiltLim * DEG);
